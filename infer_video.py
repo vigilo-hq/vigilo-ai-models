@@ -197,6 +197,101 @@ def extract_features(result) -> dict:
 
 
 # =============================================================================
+# DYNAMIC GROUND HEATMAP & SPATIAL CLUSTER ENGINE (V2)
+# =============================================================================
+
+def apply_ground_density_heatmap(frame: np.ndarray, boxes: np.ndarray) -> np.ndarray:
+    """
+    Renders a continuous 2D thermal density glow on the floor level using
+    perspective-scaled Gaussian blobs placed at each person's ground foot contact point.
+    """
+    if boxes is None or len(boxes) == 0:
+        return frame
+
+    h, w = frame.shape[:2]
+    h_sub, w_sub = max(1, h // 4), max(1, w // 4)
+    heat_accum = np.zeros((h_sub, w_sub), dtype=np.float32)
+
+    for box in boxes:
+        x1, y1, x2, y2 = box
+        fx = int(np.clip(((x1 + x2) / 2.0) / 4.0, 0, w_sub - 1))
+        fy = int(np.clip(y2 / 4.0, 0, h_sub - 1))
+        box_h = max(4.0, (y2 - y1) / 4.0)
+        radius = max(8, int(box_h * 0.45))
+        cv2.circle(heat_accum, (fx, fy), radius, 1.0, -1)
+
+    heat_blurred = cv2.GaussianBlur(heat_accum, (0, 0), sigmaX=8.0, sigmaY=8.0)
+    max_val = np.max(heat_blurred)
+    if max_val <= 0:
+        return frame
+
+    heat_norm = np.clip((heat_blurred / max(max_val, 2.5)) * 255.0, 0, 255).astype(np.uint8)
+    heat_full = cv2.resize(heat_norm, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    mask = heat_full > 40
+    if not np.any(mask):
+        return frame
+
+    heatmap_color = cv2.applyColorMap(heat_full, cv2.COLORMAP_TURBO)
+    blended = frame.copy()
+    alpha = 0.40
+    blended[mask] = cv2.addWeighted(frame[mask], 1.0 - alpha, heatmap_color[mask], alpha, 0)
+    return blended
+
+
+def detect_spatial_clusters(boxes: np.ndarray) -> tuple:
+    """
+    Identifies high-density crowd clusters, abnormal gatherings, and isolated pedestrians
+    using perspective-adaptive spatial proximity graph clustering.
+    Returns:
+        (dense_clusters, gatherings, isolated)
+    """
+    if boxes is None or len(boxes) == 0:
+        return [], [], []
+
+    n = len(boxes)
+    if n == 1:
+        return [], [], [0]
+
+    feet = np.column_stack([(boxes[:, 0] + boxes[:, 2]) / 2.0, boxes[:, 3]])
+    heights = np.maximum(10.0, boxes[:, 3] - boxes[:, 1])
+
+    dist_matrix = np.linalg.norm(feet[:, None, :] - feet[None, :, :], axis=-1)
+    height_avg_matrix = (heights[:, None] + heights[None, :]) / 2.0
+    thresh_matrix = height_avg_matrix * 0.85
+
+    adj = dist_matrix <= thresh_matrix
+
+    visited = set()
+    dense_clusters = []
+    gatherings = []
+    isolated = []
+
+    for i in range(n):
+        if i not in visited:
+            cluster = []
+            queue = [i]
+            visited.add(i)
+            while queue:
+                curr = queue.pop(0)
+                cluster.append(curr)
+                for neighbor in range(n):
+                    if neighbor not in visited and adj[curr, neighbor]:
+                        visited.add(neighbor)
+                        queue.append(neighbor)
+
+            k = len(cluster)
+            if k >= 6:
+                dense_clusters.append(cluster)
+            elif k >= 3:
+                gatherings.append(cluster)
+            else:
+                isolated.extend(cluster)
+
+    return dense_clusters, gatherings, isolated
+
+
+# =============================================================================
 # VISUAL HUD ANNOTATION ENGINE
 # =============================================================================
 
@@ -209,64 +304,111 @@ def draw_hud_and_boxes(
     person_count: int,
     density_per_mp: float,
     nn_distance: float,
-    fps: float
-) -> np.ndarray:
-    """
-    Renders high-visibility bounding boxes and a semi-transparent HUD banner.
-    """
+    fps: float,
+    show_heatmap: bool = True,
+    show_clusters: bool = True
+) -> tuple:
+    """Renders individual person bounding boxes, cluster polygons, ground heatmap, and top HUD."""
     h, w = frame.shape[:2]
     annotated = frame.copy()
 
-    # Color palette (BGR)
-    if is_crowd:
-        theme_color = (34, 48, 220)       # Crimson / Vibrant Red
-        badge_bg = (24, 30, 180)
-        status_text = "CROWD ALERT"
-    else:
-        theme_color = (60, 180, 75)       # Emerald / Calming Green
-        badge_bg = (40, 140, 55)
-        status_text = "NORMAL DENSITY"
+    # 1. Apply Dynamic Ground Density Heatmap Glow
+    if show_heatmap and boxes is not None and len(boxes) > 0:
+        annotated = apply_ground_density_heatmap(annotated, boxes)
 
-    # 1. Draw individual person bounding boxes
-    if boxes is not None and len(boxes) > 0:
+    dense_clusters, gatherings, isolated = [], [], []
+
+    # 2. Draw Spatial Clusters (Polygons & Gathering Boxes)
+    if show_clusters and boxes is not None and len(boxes) > 0:
+        dense_clusters, gatherings, isolated = detect_spatial_clusters(boxes)
+
+        # High-Density Crowd Clusters (Red/Orange Convex Hull Polygons)
+        for cluster in dense_clusters:
+            pts = []
+            for idx in cluster:
+                b = boxes[idx]
+                pts.extend([[b[0], b[3]], [b[2], b[3]], [b[0], (b[1] + b[3]) / 2.0], [b[2], (b[1] + b[3]) / 2.0]])
+            hull = cv2.convexHull(np.array(pts, dtype=np.int32))
+
+            poly_overlay = annotated.copy()
+            cv2.fillPoly(poly_overlay, [hull], (20, 45, 220))  # Translucent Red-Orange fill
+            cv2.addWeighted(poly_overlay, 0.35, annotated, 0.65, 0, annotated)
+            cv2.polylines(annotated, [hull], isClosed=True, color=(30, 50, 240), thickness=2, lineType=cv2.LINE_AA)
+
+            min_idx = np.argmin(hull[:, 0, 1])
+            top_x, top_y = hull[min_idx][0]
+            badge_text = f"crowd_density_high ({len(cluster)})"
+            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            badge_y = max(th + 6, top_y - 6)
+            cv2.rectangle(annotated, (top_x, badge_y - th - 4), (top_x + tw + 8, badge_y + 4), (20, 30, 200), -1)
+            cv2.putText(annotated, badge_text, (top_x + 4, badge_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Abnormal Gatherings (Royal Blue Bounding Boxes)
+        for cluster in gatherings:
+            cluster_boxes = boxes[cluster]
+            min_x = int(np.min(cluster_boxes[:, 0]))
+            min_y = int(np.min(cluster_boxes[:, 1]))
+            max_x = int(np.max(cluster_boxes[:, 2]))
+            max_y = int(np.max(cluster_boxes[:, 3]))
+
+            box_overlay = annotated.copy()
+            cv2.rectangle(box_overlay, (min_x, min_y), (max_x, max_y), (235, 120, 20), -1)
+            cv2.addWeighted(box_overlay, 0.15, annotated, 0.85, 0, annotated)
+            cv2.rectangle(annotated, (min_x, min_y), (max_x, max_y), (235, 120, 20), 2, cv2.LINE_AA)
+
+            badge_text = f"abnormal_gathering ({len(cluster)})"
+            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            badge_y = max(th + 6, min_y - 6)
+            cv2.rectangle(annotated, (min_x, badge_y - th - 4), (min_x + tw + 8, badge_y + 4), (200, 100, 15), -1)
+            cv2.putText(annotated, badge_text, (min_x + 4, badge_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Isolated Pedestrians (Crisp Green Bounding Boxes)
+        for idx in isolated:
+            b = boxes[idx].astype(int)
+            conf = confidences[idx] if idx < len(confidences) else 0.0
+            x1, y1 = max(0, b[0]), max(0, b[1])
+            x2, y2 = min(w - 1, b[2]), min(h - 1, b[3])
+
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (60, 180, 75), 2)
+            tag = f"person {conf:.2f}"
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+            cv2.rectangle(annotated, (x1, max(0, y1 - th - 4)), (x1 + tw + 4, max(th + 4, y1)), (45, 150, 60), -1)
+            cv2.putText(annotated, tag, (x1 + 2, max(th, y1 - 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
+
+    elif boxes is not None and len(boxes) > 0:
+        theme_color = (34, 48, 220) if is_crowd else (60, 180, 75)
         for box, conf in zip(boxes, confidences):
             x1, y1, x2, y2 = box.astype(int)
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(w - 1, x2), min(h - 1, y2)
-
-            # Box outline
             cv2.rectangle(annotated, (x1, y1), (x2, y2), theme_color, 2)
-
-            # Tiny confidence tag
             tag = f"{conf:.2f}"
-            (tw, th), baseline = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
             cv2.rectangle(annotated, (x1, max(0, y1 - th - 4)), (x1 + tw + 4, max(th + 4, y1)), theme_color, -1)
             cv2.putText(annotated, tag, (x1 + 2, max(th, y1 - 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
 
-    # 2. Semi-transparent Top HUD Banner
+    # 3. Top Glassmorphism HUD Banner
+    theme_color = (34, 48, 220) if is_crowd else (60, 180, 75)
+    badge_bg = (24, 30, 180) if is_crowd else (40, 140, 55)
+    status_text = "CROWD ALERT" if is_crowd else "NORMAL DENSITY"
+
     hud_height = max(70, int(h * 0.10))
     overlay = annotated.copy()
     cv2.rectangle(overlay, (0, 0), (w, hud_height), (18, 18, 24), -1)
-    # Blend with original frame for dark glassmorphism effect
     cv2.addWeighted(overlay, 0.85, annotated, 0.15, 0, annotated)
-
-    # Accent bottom line on HUD
     cv2.line(annotated, (0, hud_height), (w, hud_height), theme_color, 2)
 
-    # Scale factors based on frame width
     scale_title = max(0.65, min(1.0, w / 1280))
     scale_sub = max(0.45, min(0.70, w / 1280))
 
-    # Status Badge
     badge_width = int(220 * scale_title)
     badge_height = int(hud_height * 0.55)
     cv2.rectangle(annotated, (14, 10), (14 + badge_width, 10 + badge_height), badge_bg, -1)
     cv2.rectangle(annotated, (14, 10), (14 + badge_width, 10 + badge_height), theme_color, 2)
 
-    badge_label = f"[{status_text}]"
     cv2.putText(
         annotated,
-        badge_label,
+        f"[{status_text}]",
         (22, int(10 + badge_height * 0.70)),
         cv2.FONT_HERSHEY_SIMPLEX,
         scale_title,
@@ -281,9 +423,7 @@ def draw_hud_and_boxes(
     prob_bar_h = max(8, int(badge_height * 0.35))
     prob_bar_y = 10 + int(badge_height * 0.30)
 
-    # Background bar
     cv2.rectangle(annotated, (prob_bar_x, prob_bar_y), (prob_bar_x + prob_bar_w, prob_bar_y + prob_bar_h), (50, 50, 60), -1)
-    # Filled probability
     fill_w = int(prob_bar_w * np.clip(crowd_prob, 0.0, 1.0))
     cv2.rectangle(annotated, (prob_bar_x, prob_bar_y), (prob_bar_x + fill_w, prob_bar_y + prob_bar_h), theme_color, -1)
     cv2.rectangle(annotated, (prob_bar_x, prob_bar_y), (prob_bar_x + prob_bar_w, prob_bar_y + prob_bar_h), (120, 120, 130), 1)
@@ -300,12 +440,13 @@ def draw_hud_and_boxes(
         cv2.LINE_AA
     )
 
-    # Analytical Metrics Sub-bar (Second Row in HUD)
+    # Telemetry Sub-bar
     metrics_str = (
         f"People: {person_count:3d}   |   "
         f"Density: {density_per_mp:5.1f}/MP   |   "
-        f"NN-Dist: {nn_distance:0.3f}   |   "
-        f"Live FPS: {fps:4.1f}"
+        f"Dense Zones: {len(dense_clusters)}   |   "
+        f"Gatherings: {len(gatherings)}   |   "
+        f"FPS: {fps:4.1f}"
     )
     cv2.putText(
         annotated,
@@ -318,7 +459,7 @@ def draw_hud_and_boxes(
         cv2.LINE_AA
     )
 
-    return annotated
+    return annotated, len(dense_clusters), len(gatherings)
 
 
 # =============================================================================
@@ -340,6 +481,8 @@ def main():
     parser.add_argument("--smooth", type=int, default=10, help="Temporal window size for moving average probability")
     parser.add_argument("--show", action="store_true", help="Display live OpenCV window during processing")
     parser.add_argument("--no-save", action="store_true", help="Skip saving annotated video to disk")
+    parser.add_argument("--no-heatmap", action="store_true", help="Disable dynamic ground density heatmap overlay")
+    parser.add_argument("--no-clusters", action="store_true", help="Disable spatial cluster polygons and gathering boxes")
 
     args = parser.parse_args()
 
@@ -424,6 +567,8 @@ def main():
     print(f"Temporal Smooth: {args.smooth} frames buffer")
     print(f"YOLO Weights   : {yolo_path.name}")
     print(f"Classifier     : {rf_path.name}")
+    print(f"Ground Heatmap : {'Disabled' if args.no_heatmap else 'Enabled (Turbo gradient)'}")
+    print(f"Cluster Polys  : {'Disabled' if args.no_clusters else 'Enabled (High-density & gatherings)'}")
     if output_path:
         print(f"Output Video   : {output_path}")
     print("=" * 75)
@@ -511,7 +656,7 @@ def main():
             last_frame_time = curr_time
 
             # 5. Draw Annotations & HUD Banner
-            annotated_frame = draw_hud_and_boxes(
+            annotated_frame, dense_cnt, gather_cnt = draw_hud_and_boxes(
                 frame=frame,
                 boxes=boxes,
                 confidences=confs,
@@ -520,7 +665,9 @@ def main():
                 person_count=features["person_count"],
                 density_per_mp=features["people_per_megapixel"],
                 nn_distance=features["average_nearest_neighbor_distance"],
-                fps=fps_instant
+                fps=fps_instant,
+                show_heatmap=not args.no_heatmap,
+                show_clusters=not args.no_clusters
             )
 
             # 6. Save or Display
@@ -539,6 +686,7 @@ def main():
                 progress_info = f"[{processed_count}/{total_frames}]" if total_frames > 0 else f"[Frame {processed_count}]"
                 sys.stdout.write(
                     f"\r{progress_info} | FPS: {fps_instant:4.1f} | People: {features['person_count']:3d} | "
+                    f"Dense: {dense_cnt} | Gather: {gather_cnt} | "
                     f"Prob: {smoothed_prob * 100:5.1f}% | Status: {status_tag}   "
                 )
                 sys.stdout.flush()

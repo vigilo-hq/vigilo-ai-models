@@ -204,6 +204,108 @@ def extract_features(result) -> Dict[str, Any]:
 
 
 # =============================================================================
+# DYNAMIC GROUND HEATMAP & SPATIAL CLUSTER ENGINE (V2)
+# =============================================================================
+
+def apply_ground_density_heatmap(frame: np.ndarray, boxes: np.ndarray) -> np.ndarray:
+    """
+    Renders a continuous 2D thermal density glow on the floor level using
+    perspective-scaled Gaussian blobs placed at each person's ground foot contact point.
+    """
+    if boxes is None or len(boxes) == 0:
+        return frame
+
+    h, w = frame.shape[:2]
+    # Downsample 4x for ultra-fast processing (< 1.5ms)
+    h_sub, w_sub = max(1, h // 4), max(1, w // 4)
+    heat_accum = np.zeros((h_sub, w_sub), dtype=np.float32)
+
+    for box in boxes:
+        x1, y1, x2, y2 = box
+        fx = int(np.clip(((x1 + x2) / 2.0) / 4.0, 0, w_sub - 1))
+        fy = int(np.clip(y2 / 4.0, 0, h_sub - 1))
+        box_h = max(4.0, (y2 - y1) / 4.0)
+        radius = max(8, int(box_h * 0.45))
+        cv2.circle(heat_accum, (fx, fy), radius, 1.0, -1)
+
+    # Smooth blur to create continuous density field
+    heat_blurred = cv2.GaussianBlur(heat_accum, (0, 0), sigmaX=8.0, sigmaY=8.0)
+    max_val = np.max(heat_blurred)
+    if max_val <= 0:
+        return frame
+
+    # Normalize to 0-255
+    heat_norm = np.clip((heat_blurred / max(max_val, 2.5)) * 255.0, 0, 255).astype(np.uint8)
+    heat_full = cv2.resize(heat_norm, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # Only show heat above threshold to keep open walking areas clean
+    mask = heat_full > 40
+    if not np.any(mask):
+        return frame
+
+    heatmap_color = cv2.applyColorMap(heat_full, cv2.COLORMAP_TURBO)
+    blended = frame.copy()
+    alpha = 0.40
+    blended[mask] = cv2.addWeighted(frame[mask], 1.0 - alpha, heatmap_color[mask], alpha, 0)
+    return blended
+
+
+def detect_spatial_clusters(boxes: np.ndarray) -> Tuple[list, list, list]:
+    """
+    Identifies high-density crowd clusters, abnormal gatherings, and isolated pedestrians
+    using perspective-adaptive spatial proximity graph clustering.
+    Returns:
+        (dense_clusters, gatherings, isolated)
+    """
+    if boxes is None or len(boxes) == 0:
+        return [], [], []
+
+    n = len(boxes)
+    if n == 1:
+        return [], [], [0]
+
+    # Ground feet positions and body heights
+    feet = np.column_stack([(boxes[:, 0] + boxes[:, 2]) / 2.0, boxes[:, 3]])
+    heights = np.maximum(10.0, boxes[:, 3] - boxes[:, 1])
+
+    # Perspective-adaptive proximity: threshold scales with person height in frame
+    dist_matrix = np.linalg.norm(feet[:, None, :] - feet[None, :, :], axis=-1)
+    height_avg_matrix = (heights[:, None] + heights[None, :]) / 2.0
+    thresh_matrix = height_avg_matrix * 0.85
+
+    adj = dist_matrix <= thresh_matrix
+
+    # Connected components using fast BFS (zero extra dependencies)
+    visited = set()
+    dense_clusters = []
+    gatherings = []
+    isolated = []
+
+    for i in range(n):
+        if i not in visited:
+            cluster = []
+            queue = [i]
+            visited.add(i)
+            while queue:
+                curr = queue.pop(0)
+                cluster.append(curr)
+                for neighbor in range(n):
+                    if neighbor not in visited and adj[curr, neighbor]:
+                        visited.add(neighbor)
+                        queue.append(neighbor)
+
+            k = len(cluster)
+            if k >= 6:
+                dense_clusters.append(cluster)
+            elif k >= 3:
+                gatherings.append(cluster)
+            else:
+                isolated.extend(cluster)
+
+    return dense_clusters, gatherings, isolated
+
+
+# =============================================================================
 # VISUAL HUD ANNOTATION ENGINE
 # =============================================================================
 
@@ -216,36 +318,95 @@ def draw_hud_and_boxes(
     person_count: int,
     density_per_mp: float,
     nn_distance: float,
-    fps: float
-) -> np.ndarray:
-    """Renders individual person bounding boxes and a top analytical HUD banner."""
+    fps: float,
+    show_heatmap: bool = True,
+    show_clusters: bool = True
+) -> Tuple[np.ndarray, int, int]:
+    """Renders individual person bounding boxes, cluster polygons, ground heatmap, and top HUD."""
     h, w = frame.shape[:2]
     annotated = frame.copy()
 
-    # Color palette (BGR)
-    if is_crowd:
-        theme_color = (34, 48, 220)       # Crimson / Red
-        badge_bg = (24, 30, 180)
-        status_text = "CROWD ALERT"
-    else:
-        theme_color = (60, 180, 75)       # Emerald / Green
-        badge_bg = (40, 140, 55)
-        status_text = "NORMAL DENSITY"
+    # 1. Apply Dynamic Ground Density Heatmap Glow
+    if show_heatmap and boxes is not None and len(boxes) > 0:
+        annotated = apply_ground_density_heatmap(annotated, boxes)
 
-    # 1. Bounding boxes
-    if boxes is not None and len(boxes) > 0:
+    dense_clusters, gatherings, isolated = [], [], []
+
+    # 2. Draw Spatial Clusters (Polygons & Gathering Boxes)
+    if show_clusters and boxes is not None and len(boxes) > 0:
+        dense_clusters, gatherings, isolated = detect_spatial_clusters(boxes)
+
+        # High-Density Crowd Clusters (Red/Orange Convex Hull Polygons)
+        for cluster in dense_clusters:
+            pts = []
+            for idx in cluster:
+                b = boxes[idx]
+                pts.extend([[b[0], b[3]], [b[2], b[3]], [b[0], (b[1] + b[3]) / 2.0], [b[2], (b[1] + b[3]) / 2.0]])
+            hull = cv2.convexHull(np.array(pts, dtype=np.int32))
+
+            poly_overlay = annotated.copy()
+            cv2.fillPoly(poly_overlay, [hull], (20, 45, 220))  # Translucent Red-Orange fill
+            cv2.addWeighted(poly_overlay, 0.35, annotated, 0.65, 0, annotated)
+            cv2.polylines(annotated, [hull], isClosed=True, color=(30, 50, 240), thickness=2, lineType=cv2.LINE_AA)
+
+            min_idx = np.argmin(hull[:, 0, 1])
+            top_x, top_y = hull[min_idx][0]
+            badge_text = f"crowd_density_high ({len(cluster)})"
+            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            badge_y = max(th + 6, top_y - 6)
+            cv2.rectangle(annotated, (top_x, badge_y - th - 4), (top_x + tw + 8, badge_y + 4), (20, 30, 200), -1)
+            cv2.putText(annotated, badge_text, (top_x + 4, badge_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Abnormal Gatherings (Royal Blue Bounding Boxes)
+        for cluster in gatherings:
+            cluster_boxes = boxes[cluster]
+            min_x = int(np.min(cluster_boxes[:, 0]))
+            min_y = int(np.min(cluster_boxes[:, 1]))
+            max_x = int(np.max(cluster_boxes[:, 2]))
+            max_y = int(np.max(cluster_boxes[:, 3]))
+
+            box_overlay = annotated.copy()
+            cv2.rectangle(box_overlay, (min_x, min_y), (max_x, max_y), (235, 120, 20), -1)
+            cv2.addWeighted(box_overlay, 0.15, annotated, 0.85, 0, annotated)
+            cv2.rectangle(annotated, (min_x, min_y), (max_x, max_y), (235, 120, 20), 2, cv2.LINE_AA)
+
+            badge_text = f"abnormal_gathering ({len(cluster)})"
+            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            badge_y = max(th + 6, min_y - 6)
+            cv2.rectangle(annotated, (min_x, badge_y - th - 4), (min_x + tw + 8, badge_y + 4), (200, 100, 15), -1)
+            cv2.putText(annotated, badge_text, (min_x + 4, badge_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Isolated Pedestrians (Crisp Green Bounding Boxes)
+        for idx in isolated:
+            b = boxes[idx].astype(int)
+            conf = confidences[idx] if idx < len(confidences) else 0.0
+            x1, y1 = max(0, b[0]), max(0, b[1])
+            x2, y2 = min(w - 1, b[2]), min(h - 1, b[3])
+
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (60, 180, 75), 2)
+            tag = f"person {conf:.2f}"
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+            cv2.rectangle(annotated, (x1, max(0, y1 - th - 4)), (x1 + tw + 4, max(th + 4, y1)), (45, 150, 60), -1)
+            cv2.putText(annotated, tag, (x1 + 2, max(th, y1 - 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
+
+    elif boxes is not None and len(boxes) > 0:
+        # Standard fallback bounding boxes if clusters are turned off
+        theme_color = (34, 48, 220) if is_crowd else (60, 180, 75)
         for box, conf in zip(boxes, confidences):
             x1, y1, x2, y2 = box.astype(int)
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(w - 1, x2), min(h - 1, y2)
-
             cv2.rectangle(annotated, (x1, y1), (x2, y2), theme_color, 2)
             tag = f"{conf:.2f}"
             (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
             cv2.rectangle(annotated, (x1, max(0, y1 - th - 4)), (x1 + tw + 4, max(th + 4, y1)), theme_color, -1)
             cv2.putText(annotated, tag, (x1 + 2, max(th, y1 - 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
 
-    # 2. Glassmorphism Top HUD Banner
+    # 3. Top Glassmorphism HUD Banner
+    theme_color = (34, 48, 220) if is_crowd else (60, 180, 75)
+    badge_bg = (24, 30, 180) if is_crowd else (40, 140, 55)
+    status_text = "CROWD ALERT" if is_crowd else "NORMAL DENSITY"
+
     hud_height = max(70, int(h * 0.10))
     overlay = annotated.copy()
     cv2.rectangle(overlay, (0, 0), (w, hud_height), (18, 18, 24), -1)
@@ -297,8 +458,9 @@ def draw_hud_and_boxes(
     metrics_str = (
         f"People: {person_count:3d}   |   "
         f"Density: {density_per_mp:5.1f}/MP   |   "
-        f"NN-Dist: {nn_distance:0.3f}   |   "
-        f"Live FPS: {fps:4.1f}"
+        f"Dense Zones: {len(dense_clusters)}   |   "
+        f"Gatherings: {len(gatherings)}   |   "
+        f"FPS: {fps:4.1f}"
     )
     cv2.putText(
         annotated,
@@ -311,7 +473,7 @@ def draw_hud_and_boxes(
         cv2.LINE_AA
     )
 
-    return annotated
+    return annotated, len(dense_clusters), len(gatherings)
 
 
 # =============================================================================
@@ -384,12 +546,23 @@ class CrowdStreamBroadcaster:
     Runs the YOLO + Feature + Random Forest pipeline in a continuous loop.
     Stores the latest annotated JPEG frame and telemetry stats for multi-client distribution.
     """
-    def __init__(self, source, conf: float = 0.25, iou: float = 0.70, stride: int = 1, smooth: int = 10):
+    def __init__(
+        self,
+        source,
+        conf: float = 0.25,
+        iou: float = 0.70,
+        stride: int = 1,
+        smooth: int = 10,
+        show_heatmap: bool = True,
+        show_clusters: bool = True
+    ):
         self.source = source
         self.conf = conf
         self.iou = iou
         self.stride = max(1, stride)
         self.smooth = max(1, smooth)
+        self.show_heatmap = show_heatmap
+        self.show_clusters = show_clusters
 
         # Load models
         yolo_path = resolve_model_path("best.pt")
@@ -415,15 +588,28 @@ class CrowdStreamBroadcaster:
             "people_count": 0,
             "density_per_megapixel": 0.0,
             "nearest_neighbor_distance": 0.0,
+            "dense_clusters_count": 0,
+            "gatherings_count": 0,
             "fps": 0.0,
             "camera_connected": False,
             "uptime_seconds": 0,
+            "heatmap_enabled": self.show_heatmap,
+            "clusters_enabled": self.show_clusters,
         }
 
         self.running = True
         self.start_time = time.time()
         self.worker_thread = threading.Thread(target=self._inference_loop, daemon=True)
         self.worker_thread.start()
+
+    def set_display_options(self, heatmap: Optional[bool] = None, clusters: Optional[bool] = None):
+        with self.lock:
+            if heatmap is not None:
+                self.show_heatmap = heatmap
+                self.stats["heatmap_enabled"] = heatmap
+            if clusters is not None:
+                self.show_clusters = clusters
+                self.stats["clusters_enabled"] = clusters
 
     def _inference_loop(self):
         prob_history = deque(maxlen=self.smooth)
@@ -440,6 +626,8 @@ class CrowdStreamBroadcaster:
         }
         cached_prob = 0.0
         cached_is_crowd = False
+        cached_dense_cnt = 0
+        cached_gather_cnt = 0
 
         while self.running:
             frame = self.camera.read()
@@ -484,8 +672,12 @@ class CrowdStreamBroadcaster:
                 cached_boxes = result.boxes.xyxy.cpu().numpy() if result.boxes is not None else np.empty((0, 4))
                 cached_confs = result.boxes.conf.cpu().numpy() if result.boxes is not None else np.empty(0)
 
-            # 5. Draw Annotations & HUD
-            annotated_frame = draw_hud_and_boxes(
+            with self.lock:
+                cur_heatmap = self.show_heatmap
+                cur_clusters = self.show_clusters
+
+            # 5. Draw Annotations, Ground Heatmap & Cluster Polygons
+            annotated_frame, dense_cnt, gather_cnt = draw_hud_and_boxes(
                 frame=frame,
                 boxes=cached_boxes,
                 confidences=cached_confs,
@@ -494,7 +686,9 @@ class CrowdStreamBroadcaster:
                 person_count=cached_features["person_count"],
                 density_per_mp=cached_features["people_per_megapixel"],
                 nn_distance=cached_features["average_nearest_neighbor_distance"],
-                fps=fps_instant
+                fps=fps_instant,
+                show_heatmap=cur_heatmap,
+                show_clusters=cur_clusters
             )
 
             # 6. Encode to JPEG for network broadcasting
@@ -510,9 +704,13 @@ class CrowdStreamBroadcaster:
                         "people_count": cached_features["person_count"],
                         "density_per_megapixel": round(cached_features["people_per_megapixel"], 2),
                         "nearest_neighbor_distance": round(cached_features["average_nearest_neighbor_distance"], 4),
+                        "dense_clusters_count": dense_cnt,
+                        "gatherings_count": gather_cnt,
                         "fps": round(fps_instant, 1),
                         "camera_connected": self.camera.connected,
                         "uptime_seconds": int(time.time() - self.start_time),
+                        "heatmap_enabled": self.show_heatmap,
+                        "clusters_enabled": self.show_clusters,
                     }
 
     def get_latest_frame(self) -> Optional[bytes]:
@@ -554,20 +752,26 @@ def dashboard():
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
         body { background-color: #0f1117; color: #e2e8f0; padding: 24px; }
-        .container { max-width: 1200px; margin: 0 auto; }
-        .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid #232734; }
+        .container { max-width: 1280px; margin: 0 auto; }
+        .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid #232734; flex-wrap: wrap; gap: 12px; }
         .header h1 { font-size: 1.4rem; font-weight: 600; letter-spacing: -0.01em; color: #ffffff; }
         .header p { font-size: 0.85rem; color: #8892b0; margin-top: 4px; }
-        .status-pill { padding: 6px 14px; border-radius: 9999px; font-weight: 700; font-size: 0.85rem; letter-spacing: 0.05em; text-transform: uppercase; }
+        .header-controls { display: flex; gap: 10px; align-items: center; }
+        .toggle-btn { background: #1a202c; color: #a0aec0; border: 1px solid #2d3748; padding: 8px 14px; border-radius: 6px; font-size: 0.82rem; font-weight: 600; cursor: pointer; transition: all 0.2s; }
+        .toggle-btn.active { background: #2b6cb0; color: #ffffff; border-color: #3182ce; }
+        .toggle-btn:hover { opacity: 0.9; }
+        .status-pill { padding: 8px 16px; border-radius: 9999px; font-weight: 700; font-size: 0.85rem; letter-spacing: 0.05em; text-transform: uppercase; }
         .status-normal { background: rgba(56, 161, 105, 0.2); color: #48bb78; border: 1px solid #38a169; }
         .status-crowd { background: rgba(229, 62, 62, 0.25); color: #f56565; border: 1px solid #e53e3e; }
         .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; }
         .video-box { background: #161922; border-radius: 12px; overflow: hidden; border: 1px solid #232734; display: flex; align-items: center; justify-content: center; min-height: 480px; position: relative; }
         .video-box img { width: 100%; height: auto; display: block; }
         .metrics-panel { display: flex; flex-direction: column; gap: 14px; }
-        .metric-card { background: #161922; padding: 18px; border-radius: 12px; border: 1px solid #232734; }
-        .metric-card .title { font-size: 0.78rem; text-transform: uppercase; color: #8892b0; font-weight: 600; letter-spacing: 0.05em; }
-        .metric-card .value { font-size: 1.8rem; font-weight: 700; color: #ffffff; margin-top: 6px; }
+        .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .metric-card { background: #161922; padding: 16px; border-radius: 12px; border: 1px solid #232734; }
+        .metric-card.full-width { grid-column: span 2; }
+        .metric-card .title { font-size: 0.75rem; text-transform: uppercase; color: #8892b0; font-weight: 600; letter-spacing: 0.05em; }
+        .metric-card .value { font-size: 1.6rem; font-weight: 700; color: #ffffff; margin-top: 6px; }
         .metric-card .sub { font-size: 0.75rem; color: #718096; margin-top: 4px; }
         .footer { margin-top: 24px; padding-top: 16px; border-top: 1px solid #232734; font-size: 0.8rem; color: #718096; display: flex; justify-content: space-between; }
     </style>
@@ -577,9 +781,13 @@ def dashboard():
         <div class="header">
             <div>
                 <h1>Crowd Detection & Density Monitoring</h1>
-                <p>Live Ingestion & Processing Server &bull; YOLO26m + 21-Feature Random Forest</p>
+                <p>Live Ingestion & Processing Server &bull; YOLO26m + 21-Feature Random Forest &bull; Ground Heatmap & Clusters</p>
             </div>
-            <div id="statusBadge" class="status-pill status-normal">NORMAL</div>
+            <div class="header-controls">
+                <button id="btnHeatmap" class="toggle-btn active" onclick="toggleOption('heatmap')">Ground Heatmap: ON</button>
+                <button id="btnClusters" class="toggle-btn active" onclick="toggleOption('clusters')">Density Polygons: ON</button>
+                <div id="statusBadge" class="status-pill status-normal">NORMAL</div>
+            </div>
         </div>
 
         <div class="grid">
@@ -588,28 +796,42 @@ def dashboard():
             </div>
 
             <div class="metrics-panel">
-                <div class="metric-card">
-                    <div class="title">Detected Individuals</div>
-                    <div class="value" id="kpiCount">--</div>
-                    <div class="sub">Instantaneous bounding count</div>
-                </div>
+                <div class="metrics-grid">
+                    <div class="metric-card">
+                        <div class="title">Detected Individuals</div>
+                        <div class="value" id="kpiCount">--</div>
+                        <div class="sub">Total bounding count</div>
+                    </div>
 
-                <div class="metric-card">
-                    <div class="title">Spatial Density</div>
-                    <div class="value" id="kpiDensity">-- <span style="font-size: 1rem;">/ MP</span></div>
-                    <div class="sub">People per megapixel area</div>
-                </div>
+                    <div class="metric-card">
+                        <div class="title">Spatial Density</div>
+                        <div class="value" id="kpiDensity">-- <span style="font-size: 0.9rem;">/ MP</span></div>
+                        <div class="sub">People per megapixel</div>
+                    </div>
 
-                <div class="metric-card">
-                    <div class="title">Crowd Probability</div>
-                    <div class="value" id="kpiProb">--%</div>
-                    <div class="sub">10-frame smoothed classification confidence</div>
-                </div>
+                    <div class="metric-card">
+                        <div class="title">Dense Zones (≥6)</div>
+                        <div class="value" id="kpiClusters" style="color: #f56565;">--</div>
+                        <div class="sub">Clustered crowd polygons</div>
+                    </div>
 
-                <div class="metric-card">
-                    <div class="title">Inference Throughput</div>
-                    <div class="value" id="kpiFps">-- <span style="font-size: 1rem;">FPS</span></div>
-                    <div class="sub" id="kpiUptime">Uptime: --s</div>
+                    <div class="metric-card">
+                        <div class="title">Gatherings (3–5)</div>
+                        <div class="value" id="kpiGatherings" style="color: #63b3ed;">--</div>
+                        <div class="sub">Grouped huddles</div>
+                    </div>
+
+                    <div class="metric-card full-width">
+                        <div class="title">Crowd Classification Confidence</div>
+                        <div class="value" id="kpiProb">--%</div>
+                        <div class="sub">10-frame smoothed classification score</div>
+                    </div>
+
+                    <div class="metric-card full-width">
+                        <div class="title">Inference Throughput</div>
+                        <div class="value" id="kpiFps">-- <span style="font-size: 0.9rem;">FPS</span></div>
+                        <div class="sub" id="kpiUptime">Uptime: --s</div>
+                    </div>
                 </div>
             </div>
         </div>
@@ -621,6 +843,33 @@ def dashboard():
     </div>
 
     <script>
+        let heatmapOn = true;
+        let clustersOn = true;
+
+        async function toggleOption(type) {
+            if (type === 'heatmap') heatmapOn = !heatmapOn;
+            if (type === 'clusters') clustersOn = !clustersOn;
+            try {
+                await fetch(`/toggle?heatmap=${heatmapOn}&clusters=${clustersOn}`, { method: 'POST' });
+            } catch (e) {
+                console.error("Toggle failed", e);
+            }
+            updateButtons();
+        }
+
+        function updateButtons() {
+            const bH = document.getElementById('btnHeatmap');
+            const bC = document.getElementById('btnClusters');
+            if (bH) {
+                bH.className = heatmapOn ? 'toggle-btn active' : 'toggle-btn';
+                bH.innerText = 'Ground Heatmap: ' + (heatmapOn ? 'ON' : 'OFF');
+            }
+            if (bC) {
+                bC.className = clustersOn ? 'toggle-btn active' : 'toggle-btn';
+                bC.innerText = 'Density Polygons: ' + (clustersOn ? 'ON' : 'OFF');
+            }
+        }
+
         async function updateTelemetry() {
             try {
                 const res = await fetch('/stats');
@@ -628,9 +877,11 @@ def dashboard():
                 const data = await res.json();
 
                 document.getElementById('kpiCount').innerText = data.people_count;
-                document.getElementById('kpiDensity').innerHTML = data.density_per_megapixel + ' <span style="font-size: 1rem;">/ MP</span>';
+                document.getElementById('kpiDensity').innerHTML = data.density_per_megapixel + ' <span style="font-size: 0.9rem;">/ MP</span>';
+                document.getElementById('kpiClusters').innerText = data.dense_clusters_count || 0;
+                document.getElementById('kpiGatherings').innerText = data.gatherings_count || 0;
                 document.getElementById('kpiProb').innerText = (data.crowd_probability * 100).toFixed(1) + '%';
-                document.getElementById('kpiFps').innerHTML = data.fps + ' <span style="font-size: 1rem;">FPS</span>';
+                document.getElementById('kpiFps').innerHTML = data.fps + ' <span style="font-size: 0.9rem;">FPS</span>';
                 document.getElementById('kpiUptime').innerText = 'Uptime: ' + data.uptime_seconds + 's';
 
                 const badge = document.getElementById('statusBadge');
@@ -677,6 +928,20 @@ def video_feed():
     )
 
 
+@app.post("/toggle")
+@app.get("/toggle")
+def toggle_display(heatmap: Optional[bool] = None, clusters: Optional[bool] = None):
+    """Dynamically enables or disables ground density heatmap and cluster polygons."""
+    if broadcaster is None:
+        return {"status": "error", "message": "Broadcaster not initialized"}
+    broadcaster.set_display_options(heatmap=heatmap, clusters=clusters)
+    return {
+        "status": "ok",
+        "heatmap_enabled": broadcaster.show_heatmap,
+        "clusters_enabled": broadcaster.show_clusters
+    }
+
+
 @app.get("/stats")
 def get_stats():
     """Live JSON telemetry state for automated alarm systems or web dashboards."""
@@ -700,7 +965,7 @@ def healthcheck():
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Crowd Detection V1 — FastAPI Real-time Live Streaming Server",
+        description="Crowd Detection V1/V2 — FastAPI Real-time Live Streaming Server",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument("--source", default=os.getenv("CROWD_STREAM_SOURCE", "0"), help="Webcam index (0), RTSP URL, or video file path")
@@ -710,6 +975,8 @@ def parse_args():
     parser.add_argument("--iou", type=float, default=0.70, help="YOLO IoU threshold")
     parser.add_argument("--stride", type=int, default=1, help="Frame stride (process every Nth frame, e.g. 2 for 50% compute savings)")
     parser.add_argument("--smooth", type=int, default=10, help="Temporal probability moving average window size")
+    parser.add_argument("--no-heatmap", action="store_true", help="Start with ground heatmap disabled")
+    parser.add_argument("--no-clusters", action="store_true", help="Start with spatial cluster polygons disabled")
     return parser.parse_args()
 
 
@@ -719,15 +986,17 @@ def main():
 
     print()
     print("=" * 75)
-    print(" CROWD DETECTION V1 — REAL-TIME FASTAPI STREAMING SERVER")
+    print(" CROWD DETECTION — REAL-TIME FASTAPI STREAMING SERVER")
     print("=" * 75)
-    print(f"Source         : {args.source}")
-    print(f"Server Host    : http://{args.host}:{args.port}")
-    print(f"Stride         : Process every {args.stride} frame(s)")
-    print(f"Temporal Smooth: {args.smooth} frames")
-    print(f"Dashboard URL  : http://localhost:{args.port}/")
-    print(f"Live Stream    : http://localhost:{args.port}/video_feed")
-    print(f"Telemetry API  : http://localhost:{args.port}/stats")
+    print(f"Source          : {args.source}")
+    print(f"Server Host     : http://{args.host}:{args.port}")
+    print(f"Stride          : Process every {args.stride} frame(s)")
+    print(f"Temporal Smooth : {args.smooth} frames")
+    print(f"Ground Heatmap  : {'Disabled' if args.no_heatmap else 'Enabled'}")
+    print(f"Density Polygons: {'Disabled' if args.no_clusters else 'Enabled'}")
+    print(f"Dashboard URL   : http://localhost:{args.port}/")
+    print(f"Live Stream     : http://localhost:{args.port}/video_feed")
+    print(f"Telemetry API   : http://localhost:{args.port}/stats")
     print("=" * 75)
     print()
 
@@ -737,7 +1006,9 @@ def main():
         conf=args.conf,
         iou=args.iou,
         stride=args.stride,
-        smooth=args.smooth
+        smooth=args.smooth,
+        show_heatmap=not args.no_heatmap,
+        show_clusters=not args.no_clusters
     )
 
     try:

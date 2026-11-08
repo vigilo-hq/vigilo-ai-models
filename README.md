@@ -326,7 +326,7 @@ Annotated image saved: output/pexels-david-gracia-242488507-12334707_prediction.
 
 ### Video & Stream Inference (`infer_video.py`)
 
-Processes video files, local webcams, or IP camera RTSP streams frame-by-frame, rendering bounding boxes and a semi-transparent analytical Heads-Up Display (HUD) banner, exporting the result to a marked `.mp4` video.
+Processes video files, local webcams, or IP camera RTSP streams frame-by-frame, rendering individual detections, spatial density clusters, dynamic ground heatmaps, and a semi-transparent analytical Heads-Up Display (HUD) banner, exporting the result to a marked `.mp4` video.
 
 ```bash
 # 1. Process video file (saves marked video to output/<source>_marked.mp4)
@@ -335,14 +335,23 @@ python3 infer_video.py input/sample_crowd.mp4
 # 2. Process with frame stride (skip every 2nd frame for 50% compute savings)
 python3 infer_video.py input/sample_crowd.mp4 --stride 2
 
-# 3. Live webcam with desktop GUI window (press 'q' to quit)
+# 3. Disable ground heatmap or spatial clusters if desired
+python3 infer_video.py input/sample_crowd.mp4 --no-heatmap
+python3 infer_video.py input/sample_crowd.mp4 --no-clusters
+
+# 4. Live webcam with desktop GUI window (press 'q' to quit)
 python3 infer_video.py 0 --show
 
-# 4. Ingest live CCTV RTSP feed
+# 5. Ingest live CCTV RTSP feed
 python3 infer_video.py rtsp://admin:password@192.168.1.100:554/live --show
 ```
 
 #### Key Capabilities:
+* **Dynamic Ground Density Heatmap**: Calculates a 4x downsampled Gaussian kernel at pedestrian foot contact coordinates `((x1+x2)/2, y2)` scaled to perspective box height. Mapped via OpenCV `COLORMAP_TURBO` and alpha-blended at 40% onto the ground plane beneath pedestrian clusters.
+* **Perspective-Adaptive Spatial Clustering**: Dynamically scales proximity thresholds based on bounding box height ($0.85 \times \text{height}$) to account for 3D camera perspective. Connected components are grouped via BFS:
+  * **High-Density Crowd Zones (`crowd_density_high`)**: Enclosed in translucent red-orange convex hull polygons ($\ge 6$ people).
+  * **Abnormal Gatherings (`abnormal_gathering`)**: Enclosed in royal blue bounding boxes ($3-5$ huddled people).
+  * **Dispersed Pedestrians (`person`)**: Marked with individual crisp green bounding boxes.
 * **Anti-Flicker Temporal Moving Average**: Uses a rolling 10-frame probability buffer to prevent label flickering when individuals are momentarily occluded.
 * **Analytical Glassmorphism HUD**: Overlays a top analytical bar displaying dynamic status (`[CROWD ALERT]` in red vs `[NORMAL DENSITY]` in green), probability gauge bar, count, density per megapixel, and real-time processing FPS.
 * **Smart Stride Subsampling**: Allows 15 FPS or 10 FPS processing (`--stride 2` or `--stride 3`) for a 50%–70% reduction in GPU/CPU consumption.
@@ -351,7 +360,7 @@ python3 infer_video.py rtsp://admin:password@192.168.1.100:554/live --show
 
 ### 24/7 FastAPI Live CCTV Streaming Server (`stream_server.py`)
 
-A production-grade, asynchronous streaming server designed for continuous 24/7 CCTV ingestion and multi-client web broadcasting.
+A production-grade, asynchronous streaming server designed for continuous 24/7 CCTV ingestion, real-time spatial analytics, and multi-client web broadcasting.
 
 ```bash
 # 1. Start server with live CCTV RTSP feed
@@ -362,11 +371,15 @@ python3 stream_server.py --source 0
 
 # 3. Start server with test video in an infinite loop
 python3 stream_server.py --source input/12781687_1920_1080_30fps.mp4 --stride 2
+
+# 4. Start server with specific layers disabled by default
+python3 stream_server.py --source 0 --no-heatmap --no-clusters
 ```
 
 #### Streaming Architecture:
 * **Decoupled Capture Worker (`RTSPCameraStream`)**: Runs in an isolated background thread, constantly reading and overwriting a single `latest_frame` buffer. This guarantees that RTSP network queues never build up lag, keeping delay strictly under 150 ms.
-* **Broadcast Engine (`CrowdStreamBroadcaster`)**: Performs inference and annotation once, broadcasting the resulting stream to unlimited connected clients without multiplying GPU compute.
+* **Broadcast Engine (`CrowdStreamBroadcaster`)**: Performs inference, ground heatmap projection, spatial clustering, and HUD annotation once, broadcasting the resulting stream to unlimited connected clients without multiplying GPU compute.
+* **Interactive Live Overlays**: Features real-time toggle switches for Ground Heatmap and Spatial Cluster Polygons directly on the web dashboard (or via `POST /toggle`), updating the stream instantly without server restarts.
 * **Automatic Reconnect**: Seamlessly re-establishes dropped RTSP streams if network connectivity flickers.
 
 ---
@@ -394,13 +407,14 @@ vlc http://localhost:8000/video_feed
 
 ### FastAPI Streaming Endpoints (`stream_server.py`)
 
-The streaming server exposes four REST/Streaming endpoints:
+The streaming server exposes five REST/Streaming endpoints:
 
 | Endpoint | HTTP Method | Response Content-Type | Description |
 | :--- | :---: | :--- | :--- |
-| **`/`** | `GET` | `text/html` | Real-time dark-mode web monitoring dashboard with embedded video and live KPI cards. |
+| **`/`** | `GET` | `text/html` | Real-time dark-mode web monitoring dashboard with embedded live feed, dynamic toggle switches, and KPI cards. |
 | **`/video_feed`** | `GET` | `multipart/x-mixed-replace` | Continuous MJPEG stream compatible with `<img>` tags, VLC, and mpv. |
 | **`/stats`** | `GET` | `application/json` | Real-time JSON telemetry payload for external automation and alert systems. |
+| **`/toggle`** | `POST` | `application/json` | Dynamically toggles visual overlay features (`heatmap` or `clusters`) at runtime. |
 | **`/health`** | `GET` | `application/json` | Container/process healthcheck endpoint. |
 
 #### 1. Live Telemetry Endpoint: `GET /stats`
@@ -414,6 +428,8 @@ The streaming server exposes four REST/Streaming endpoints:
   "people_count": 19,
   "density_per_megapixel": 14.82,
   "nearest_neighbor_distance": 0.0381,
+  "dense_clusters_count": 1,
+  "gatherings_count": 2,
   "fps": 31.4,
   "camera_connected": true,
   "uptime_seconds": 240
@@ -427,13 +443,43 @@ The streaming server exposes four REST/Streaming endpoints:
 * `people_count` *(integer)*: Instantaneous count of detected individuals in the latest frame.
 * `density_per_megapixel` *(float)*: Normalized density (people per $1,000,000$ pixels).
 * `nearest_neighbor_distance` *(float)*: Normalized average Euclidean distance between nearest individuals.
+* `dense_clusters_count` *(integer)*: Number of high-density crowd clusters detected ($\ge 6$ people).
+* `gatherings_count` *(integer)*: Number of medium huddled groupings detected ($3-5$ people).
 * `fps` *(float)*: Real-time inference throughput speed.
 * `camera_connected` *(boolean)*: Connection state of the RTSP/webcam capture thread.
 * `uptime_seconds` *(integer)*: Server elapsed running time in seconds.
 
-#### 2. Live Web Dashboard: `GET /`
+#### 2. Dynamic Feature Toggle Endpoint: `GET / POST /toggle`
+
+Dynamically flips visual overlays on the live stream without requiring a server restart or client reconnection.
+
+##### Query Parameters:
+* `heatmap` *(optional boolean)*: `true` to enable ground density heatmap, `false` to disable.
+* `clusters` *(optional boolean)*: `true` to enable cluster polygons and gathering boxes, `false` to disable.
+
+##### Example:
+```bash
+# Toggle heatmap off
+curl -X POST "http://localhost:8000/toggle?heatmap=false"
+
+# Toggle spatial clusters on
+curl -X POST "http://localhost:8000/toggle?clusters=true"
+```
+
+##### Response Schema:
+```json
+{
+  "status": "ok",
+  "heatmap_enabled": false,
+  "clusters_enabled": true
+}
+```
+
+#### 3. Live Web Dashboard: `GET /`
 Serves a self-contained, responsive web interface:
 * Embedded `<img src="/video_feed" />` displaying the live stream with sub-50ms latency.
+* Interactive toggle switches for **Ground Heatmap (ON/OFF)** and **Density Polygons (ON/OFF)** that trigger `POST /toggle`.
+* Real-time KPI cards displaying Status, Crowd Probability, People Count, Dense Zones ($\ge 6$), Gatherings ($3-5$), and Live FPS.
 * Client-side polling of `/stats` every 500ms to update KPI metrics dynamically without full-page reloads.
 
 ---
