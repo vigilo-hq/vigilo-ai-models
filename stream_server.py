@@ -45,7 +45,7 @@ import pickle
 import sys
 import threading
 import time
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 import warnings
 
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -973,7 +973,7 @@ def parse_args():
     parser.add_argument("--port", type=int, default=8000, help="Port to listen on")
     parser.add_argument("--conf", type=float, default=0.25, help="YOLO confidence threshold")
     parser.add_argument("--iou", type=float, default=0.70, help="YOLO IoU threshold")
-    parser.add_argument("--stride", type=int, default=1, help="Frame stride (process every Nth frame, e.g. 2 for 50% compute savings)")
+    parser.add_argument("--stride", type=int, default=1, help="Frame stride (process every Nth frame, e.g. 2 for 50%% compute savings)")
     parser.add_argument("--smooth", type=int, default=10, help="Temporal probability moving average window size")
     parser.add_argument("--no-heatmap", action="store_true", help="Start with ground heatmap disabled")
     parser.add_argument("--no-clusters", action="store_true", help="Start with spatial cluster polygons disabled")
